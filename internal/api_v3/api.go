@@ -50,6 +50,15 @@ type APIv3Controller struct {
 	Requester aaa_api.Requester
 }
 
+// parseDate converts an avalanche.org date to a Unix timestamp.
+func parseDate(date string) (int, error) {
+	t, err := time.Parse(RFC3339Z, date)
+	if err != nil {
+		return 0, err
+	}
+	return int(t.Unix()), nil
+}
+
 func (controller *APIv3Controller) GetForecast(c *gin.Context) {
 	avalanche_center := c.Param("center")
 	response, err := controller.Requester.GetForecastByCenter(avalanche_center)
@@ -77,43 +86,33 @@ func (controller *APIv3Controller) GetForecast(c *gin.Context) {
 	mostSevereAreaName := ""
 
 	for _, feature := range response.Features {
-		errorParsingDates := false
-		updatedAt, err := time.Parse(RFC3339Z, feature.Properties.StartDate)
-		if err != nil {
-			slog.Error("error_parsing_end_date", slog.Any("err", err))
-			errorParsingDates = true
-		}
-		expiresAt, err := time.Parse(RFC3339Z, feature.Properties.EndDate)
-		if err != nil {
-			slog.Error("error_parsing_end_date", slog.Any("err", err))
-			errorParsingDates = true
+		updatedAt, updatedAtErr := parseDate(feature.Properties.StartDate)
+		expiresAt, expiresAtErr := parseDate(feature.Properties.EndDate)
+
+		if updatedAtErr != nil || expiresAtErr != nil {
+			// Areas without a danger rating often have no dates. They must not hide
+			// the center's other areas. A rating without valid dates can't be trusted.
+			hasRating := feature.Properties.DangerLevel > 0
+			if hasRating && !feature.Properties.OffSeason {
+				slog.Error("invalid_dates",
+					slog.String("area_name", feature.Properties.Name),
+					slog.String("start_date", feature.Properties.StartDate),
+					slog.String("end_date", feature.Properties.EndDate))
+				c.JSON(http.StatusInternalServerError, EnvelopeError{
+					Status:  ResponseStatusError,
+					Message: "forecast has invalid expiration date",
+				})
+				return
+			}
+			updatedAt, expiresAt = 0, 0
 		}
 
-		if errorParsingDates && !feature.Properties.OffSeason {
-			slog.Error("invalid_dates",
-				slog.String("area_name", feature.Properties.Name),
-				slog.String("start_date", feature.Properties.StartDate),
-				slog.String("end_date", feature.Properties.EndDate))
-			c.JSON(http.StatusInternalServerError, EnvelopeError{
-				Status:  ResponseStatusError,
-				Message: "forecast has invalid expiration date",
-			})
-			return
-		}
-
-		var updatedAtInt = 0
-		var expiresAtInt = 0
-
-		if !errorParsingDates {
-			updatedAtInt = int(updatedAt.Unix())
-			expiresAtInt = int(expiresAt.Unix())
-		}
 		forecastArea := ForecastArea{
 			Name:         feature.Properties.Name,
 			DangerLevel:  feature.Properties.DangerLevel,
 			TravelAdvice: feature.Properties.TravelAdvice,
-			UpdatedAt:    updatedAtInt,
-			ExpiresAt:    expiresAtInt,
+			UpdatedAt:    updatedAt,
+			ExpiresAt:    expiresAt,
 			OffSeason:    feature.Properties.OffSeason,
 		}
 
